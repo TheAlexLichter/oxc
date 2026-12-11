@@ -289,19 +289,36 @@ pub fn create_unused_directives_report(
     }
 
     // Report unused enable comments
-    let unused_enable = directives.unused_enable_comments();
-    for (directive_prefix, rule_name, span) in unused_enable {
-        let message = if let Some(rule_name) = rule_name {
-            directive_prefix.unused_enable_rule_message(rule_name)
-        } else {
-            directive_prefix.unused_enable_message()
+    let enable_fix_message = "remove unused enable directive";
+    for unused_comment in directives.unused_enable_comments() {
+        let prefix = unused_comment.directive_prefix;
+        let create_fix = |rule| {
+            unused_comment
+                .create_fix(source_text, rule)
+                .map(|fix| fix.with_message(enable_fix_message))
         };
-        reports.push(build_unused_disable_diagnostic_report(
-            message, *span, severity, line_index,
-            // TODO: fixer
-            // copy the structure of disable directives
-            None,
-        ));
+        match &unused_comment.r#type {
+            RuleCommentType::All => {
+                reports.push(build_unused_disable_diagnostic_report(
+                    prefix.unused_enable_message(),
+                    unused_comment.span,
+                    severity,
+                    line_index,
+                    create_fix(None),
+                ));
+            }
+            RuleCommentType::Single(rules) => {
+                for rule in rules {
+                    reports.push(build_unused_disable_diagnostic_report(
+                        prefix.unused_enable_rule_message(&rule.rule_name),
+                        rule.name_span,
+                        severity,
+                        line_index,
+                        create_fix(Some(rule)),
+                    ));
+                }
+            }
+        }
     }
 
     reports

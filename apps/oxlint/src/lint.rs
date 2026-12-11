@@ -1378,6 +1378,20 @@ mod test {
             fix_suggestions,
         );
 
+        let enable = "const a = 1;\n/* oxlint-enable no-debugger */\nconst b = 2;\n// eslint-enable\nconst c = 3;\n";
+        tester.test_fix_with_args(
+            "unused_enable_directives.js",
+            enable,
+            "const a = 1;\nconst b = 2;\n// eslint-enable\nconst c = 3;\n",
+            fix,
+        );
+        tester.test_fix_with_args(
+            "unused_enable_directives.js",
+            enable,
+            "const a = 1;\nconst b = 2;\nconst c = 3;\n",
+            fix_suggestions,
+        );
+
         // Directive spans are stale once other fixes rewrite the file, so the directive is
         // only removed by the next run.
         tester.test_fix_with_args(
@@ -1406,6 +1420,13 @@ mod test {
             "// oxlint-disable-next-line no-debugger\nconst a = 1;\n// eslint-disable-next-line no-debugger, no-new-wrappers\nvar x = new String('Hello world');\n",
             "const a = 1;\n// eslint-disable-next-line no-new-wrappers\nvar x = new String('Hello world');\n",
             &["--report-unused-disable-directives-severity=off", "--fix-unused-disable-directives"],
+        );
+        // Removes unused enable directives too.
+        tester.test_fix_with_exact_args(
+            "unused_enable_directives_only.js",
+            "const a = 1;\n/* oxlint-enable no-debugger */\nconst b = 2;\n// eslint-enable\nconst c = 3;\n",
+            "const a = 1;\nconst b = 2;\nconst c = 3;\n",
+            fix_unused_disable_directives,
         );
 
         tester.test_fix_with_exact_args(

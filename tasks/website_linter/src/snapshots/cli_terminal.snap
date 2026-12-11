@@ -56,7 +56,7 @@ Fix Problems
                               the output.
         --fix-suggestions     Apply auto-fixable suggestions. May change program behavior.
         --fix-dangerously     Apply dangerous fixes and suggestions
-        --fix-unused-disable-directives  Remove unused `oxlint-disable` and `eslint-disable`
+        --fix-unused-disable-directives  Remove unused `oxlint-` and `eslint-` disable and enable
                               directives. Can be used without other fix options to only remove
                               unused directives. Reports unused directives as warnings if reporting
                               is not enabled with a severity.

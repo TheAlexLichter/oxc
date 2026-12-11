@@ -275,8 +275,9 @@ impl RuleCommentRule {
             return false;
         };
 
-        let directive_name = self.directive_prefix.disable_directive_name();
-        !matches!(token.strip_prefix(directive_name), Some("" | "-next-line" | "-line"))
+        let disable_directive_name = self.directive_prefix.disable_directive_name();
+        !matches!(token.strip_prefix(disable_directive_name), Some("" | "-next-line" | "-line"))
+            && token != self.directive_prefix.enable_directive_name()
     }
 }
 
@@ -307,31 +308,69 @@ pub struct DisableRuleComment {
 impl DisableRuleComment {
     /// Remove the comment, preserving separators when it shares a line with code.
     pub fn create_fix(&self, source_text: &str) -> Fix {
-        let has_code_before = source_text[..self.span.start as usize]
-            .rsplit(is_line_terminator)
-            .next()
-            .is_some_and(|text| !text.trim().is_empty());
-        let has_code_after = source_text[self.span.end as usize..]
-            .split(is_line_terminator)
-            .next()
-            .is_some_and(|text| !text.trim().is_empty());
-        let replacement = if has_code_before || has_code_after {
-            let line_terminators: String = self
-                .span
-                .source_text(source_text)
-                .chars()
-                .filter(|&ch| is_line_terminator(ch))
-                .collect();
-            if line_terminators.is_empty() {
-                Cow::Borrowed(" ")
-            } else {
-                Cow::Owned(line_terminators)
-            }
-        } else {
-            Cow::Borrowed("")
-        };
-        Fix::new(replacement, self.fix_span)
+        remove_comment_fix(source_text, self.span, self.fix_span)
             .with_kind(self.directive_prefix.unused_directive_fix_kind())
+    }
+}
+
+/// Remove a directive comment, preserving separators when it shares a line with code.
+fn remove_comment_fix(source_text: &str, span: Span, fix_span: Span) -> Fix {
+    let has_code_before = source_text[..span.start as usize]
+        .rsplit(is_line_terminator)
+        .next()
+        .is_some_and(|text| !text.trim().is_empty());
+    let has_code_after = source_text[span.end as usize..]
+        .split(is_line_terminator)
+        .next()
+        .is_some_and(|text| !text.trim().is_empty());
+    let replacement = if has_code_before || has_code_after {
+        let line_terminators: String =
+            span.source_text(source_text).chars().filter(|&ch| is_line_terminator(ch)).collect();
+        if line_terminators.is_empty() { Cow::Borrowed(" ") } else { Cow::Owned(line_terminators) }
+    } else {
+        Cow::Borrowed("")
+    };
+    Fix::new(replacement, fix_span)
+}
+
+/// An enable comment with at least one rule that doesn't close a disable directive.
+#[derive(Debug, Eq, PartialEq, Clone)]
+pub struct UnusedEnableComment {
+    /// Prefix used by the directive comment (`eslint` or `oxlint`).
+    pub directive_prefix: DirectivePrefix,
+    /// Content span of the comment. Used for diagnostic labels of comments enabling all rules.
+    pub span: Span,
+    /// Full outer span of the comment (including `//` or `/* */` delimiters).
+    outer_span: Span,
+    /// Span used for the fix. See [`DisableRuleComment::fix_span`].
+    pub fix_span: Span,
+    /// [`RuleCommentType::All`] if the comment enables all rules, otherwise its unused rules.
+    pub r#type: RuleCommentType,
+    /// Whether every rule named by the comment is unused.
+    all_rules_unused: bool,
+    /// Whether removing the unused rules keeps the meaning of the directives.
+    ///
+    /// Oxlint pairs an enable directive only with a disable directive of the same kind, while
+    /// ESLint also lets `enable` close `disable rule` and `enable rule` partially close `disable`.
+    /// Removing such an enable directive would extend the disable directive, so it is only fixable
+    /// if no disable directive it could close is active.
+    fixable: bool,
+}
+
+impl UnusedEnableComment {
+    /// Create a fix that removes `rule`, or the whole comment if all its rules are unused.
+    ///
+    /// Returns `None` if removing it could change which rules are disabled.
+    pub fn create_fix(&self, source_text: &str, rule: Option<&RuleCommentRule>) -> Option<Fix> {
+        if !self.fixable {
+            return None;
+        }
+        let fix = match rule {
+            Some(rule) if !self.all_rules_unused => rule.create_fix(source_text, self.outer_span),
+            _ => remove_comment_fix(source_text, self.outer_span, self.fix_span)
+                .with_kind(self.directive_prefix.unused_directive_fix_kind()),
+        };
+        Some(fix)
     }
 }
 
@@ -341,8 +380,8 @@ pub struct DisableDirectives {
     intervals: Lapper<u32, DisabledRule>,
     /// All comments that disable one or more specific rules
     disable_rule_comments: Box<[DisableRuleComment]>,
-    /// Spans of unused enable directives
-    unused_enable_comments: Box<[(DirectivePrefix, Option<String>, Span)]>,
+    /// Enable comments with rules that don't close a disable directive
+    unused_enable_comments: Box<[UnusedEnableComment]>,
     /// Spans of used enable directives, to filter out unused
     used_disable_comments: RefCell<Vec<DisabledRule>>,
     /// Hash of the source text these directives were built from, if recorded
@@ -430,7 +469,7 @@ impl DisableDirectives {
         &self.disable_rule_comments
     }
 
-    pub fn unused_enable_comments(&self) -> &[(DirectivePrefix, Option<String>, Span)] {
+    pub fn unused_enable_comments(&self) -> &[UnusedEnableComment] {
         &self.unused_enable_comments
     }
 
@@ -513,8 +552,8 @@ pub struct DisableDirectivesBuilder {
     disable_start_map: FxHashMap<String, (u32, DirectivePrefix, Span, Span, Span)>,
     /// All comments that disable one or more specific rules
     disable_rule_comments: Vec<DisableRuleComment>,
-    /// Spans of unused enable directives
-    unused_enable_comments: Vec<(DirectivePrefix, Option<String>, Span)>,
+    /// Enable comments with rules that don't close a disable directive
+    unused_enable_comments: Vec<UnusedEnableComment>,
 }
 
 impl DisableDirectivesBuilder {
@@ -597,9 +636,6 @@ impl DisableDirectivesBuilder {
         // only `disable-all` & `enable-all`, or `disable-rule` & `enable-rule` will add to intervals for disable directives
         // `disable-all` & `enable-rule` -> lone `disable-all` (enable-rule find not disable-rule before itself)
         // https://github.com/eslint/eslint/blob/f67d5e875324a9d899598b11807a9c7624021432/lib/linter/apply-disable-directives.js#L308
-
-        // enable directive keep the same logic for checking unused
-        let mut unused_enable_directives: Vec<(DirectivePrefix, Option<String>, Span)> = vec![];
 
         for comment in comments {
             let comment_span = comment.content_span();
@@ -805,10 +841,20 @@ impl DisableDirectivesBuilder {
                             );
                         } else {
                             // collect as unused enable (see more at note comments in beginning of this method)
-                            unused_enable_directives.push((directive_prefix, None, comment_span));
+                            self.unused_enable_comments.push(UnusedEnableComment {
+                                directive_prefix,
+                                span: comment_span,
+                                outer_span,
+                                fix_span: comment_fix_span,
+                                r#type: RuleCommentType::All,
+                                all_rules_unused: true,
+                                fixable: self.disable_start_map.is_empty(),
+                            });
                         }
                     } else {
                         // `eslint-enable rule-name1, rule-name2`
+                        let rule_count = rule_names.len();
+                        let mut unused_rules = vec![];
                         for (rule_name, name_span) in rule_names {
                             let name_span = name_span.move_right(rule_list_start);
                             if let Some((
@@ -833,12 +879,23 @@ impl DisableDirectivesBuilder {
                                 );
                             } else {
                                 // collect as unused enable (see more at note comments in beginning of this method)
-                                unused_enable_directives.push((
+                                unused_rules.push(RuleCommentRule {
                                     directive_prefix,
-                                    Some(rule_name.to_string()),
+                                    rule_name: rule_name.to_string(),
                                     name_span,
-                                ));
+                                });
                             }
+                        }
+                        if !unused_rules.is_empty() {
+                            self.unused_enable_comments.push(UnusedEnableComment {
+                                directive_prefix,
+                                span: comment_span,
+                                outer_span,
+                                fix_span: comment_fix_span,
+                                all_rules_unused: unused_rules.len() == rule_count,
+                                r#type: RuleCommentType::Single(unused_rules),
+                                fixable: self.disable_all_start.is_none(),
+                            });
                         }
                     }
                 }
@@ -872,9 +929,6 @@ impl DisableDirectivesBuilder {
                 },
             );
         }
-
-        // Collect unused `enable` directives
-        self.unused_enable_comments = unused_enable_directives;
     }
 
     /// Matches an `eslint-*` or `oxlint-*` directive (`*-disable*` / `*-enable`) at the start of a comment.
@@ -1414,7 +1468,7 @@ semi*/
 
 /// Create messages for unused disable and enable directives.
 ///
-/// With `fix`, unused disable directives get a fix that removes them when the given
+/// With `fix`, unused directives get a fix that removes them when the given
 /// [`FixKind`] allows it. Fixes are computed against the given source text, which must
 /// be the source the directives were built from.
 pub fn create_unused_directives_messages(
@@ -1423,6 +1477,7 @@ pub fn create_unused_directives_messages(
     fix: Option<(FixKind, &str)>,
 ) -> Vec<Message> {
     let fix_message = "remove unused disable directive";
+    let enable_fix_message = "remove unused enable directive";
     let severity = if severity == crate::AllowWarnDeny::Deny {
         oxc_diagnostics::Severity::Error
     } else {
@@ -1476,14 +1531,37 @@ pub fn create_unused_directives_messages(
     }
 
     // Report unused enable comments
-    let unused_enable = directives.unused_enable_comments();
-    for (directive_prefix, rule_name, span) in unused_enable {
-        let message = if let Some(rule_name) = rule_name {
-            directive_prefix.unused_enable_rule_message(rule_name)
-        } else {
-            directive_prefix.unused_enable_message()
+    for unused_comment in directives.unused_enable_comments() {
+        let prefix = unused_comment.directive_prefix;
+        let fix_source_text = fix
+            .filter(|(kind, _)| kind.can_apply(prefix.unused_directive_fix_kind()))
+            .map(|(_, source_text)| source_text);
+        let create_fixes = |rule: Option<&RuleCommentRule>| {
+            fix_source_text
+                .and_then(|source_text| unused_comment.create_fix(source_text, rule))
+                .map_or(PossibleFixes::None, |fix| {
+                    PossibleFixes::Single(fix.with_message(enable_fix_message))
+                })
         };
-        messages.push(Message::new(diagnostic(message, *span), PossibleFixes::None));
+        match &unused_comment.r#type {
+            RuleCommentType::All => {
+                messages.push(Message::new(
+                    diagnostic(prefix.unused_enable_message(), unused_comment.span),
+                    create_fixes(None),
+                ));
+            }
+            RuleCommentType::Single(rules) => {
+                for rule in rules {
+                    messages.push(Message::new(
+                        diagnostic(
+                            prefix.unused_enable_rule_message(&rule.rule_name),
+                            rule.name_span,
+                        ),
+                        create_fixes(Some(rule)),
+                    ));
+                }
+            }
+        }
     }
 
     messages
@@ -1625,10 +1703,9 @@ mod tests {
 
                 assert_eq!(unused.len(), 1);
 
-                let (_unused_prefix, unused_rule_name, unused_span) = unused.first().unwrap();
                 let comment_span = comments.first().unwrap().content_span();
-                assert_eq!(unused_rule_name.as_deref(), None);
-                assert_eq!(*unused_span, comment_span);
+                assert_eq!(unused[0].r#type, RuleCommentType::All);
+                assert_eq!(unused[0].span, comment_span);
             },
         );
     }
@@ -1648,31 +1725,87 @@ mod tests {
             |_source_text, comments, directives| {
                 let unused = directives.unused_enable_comments();
 
-                assert_eq!(unused.len(), 2);
+                assert_eq!(unused.len(), 1);
+                let RuleCommentType::Single(rules) = &unused[0].r#type else {
+                    panic!("expected the unused rules to be reported");
+                };
+                assert_eq!(rules.len(), 2);
 
-                let (
-                    _unused_prefix_no_debugger,
-                    unused_rule_name_no_debugger,
-                    unused_span_no_debugger,
-                ) = unused.first().unwrap();
-                assert_eq!(unused_rule_name_no_debugger.as_deref(), Some("no-debugger"));
+                assert_eq!(rules[0].rule_name, "no-debugger");
                 assert_eq!(
-                    *unused_span_no_debugger,
+                    rules[0].name_span,
                     Span::sized(comments[0].content_span().start + 15, 11)
                 );
 
-                let (
-                    _unused_prefix_no_console,
-                    unused_rule_name_no_console,
-                    unused_span_no_console,
-                ) = unused.last().unwrap();
-                assert_eq!(unused_rule_name_no_console.as_deref(), Some("no-console"));
+                assert_eq!(rules[1].rule_name, "no-console");
                 assert_eq!(
-                    *unused_span_no_console,
+                    rules[1].name_span,
                     Span::sized(comments[0].content_span().start + 28, 10)
                 );
             },
         );
+    }
+
+    #[test]
+    fn fix_unused_enable_directives() {
+        fn fix_unused_enables(source_text: &str) -> String {
+            let allocator = Allocator::default();
+            let semantic = process_source(&allocator, source_text);
+            let directives =
+                DisableDirectivesBuilder::new().build(source_text, semantic.comments());
+            let fixes = directives
+                .unused_enable_comments()
+                .iter()
+                .flat_map(|comment| match &comment.r#type {
+                    RuleCommentType::All => vec![comment.create_fix(source_text, None)],
+                    RuleCommentType::Single(rules) => rules
+                        .iter()
+                        .map(|rule| comment.create_fix(source_text, Some(rule)))
+                        .collect(),
+                })
+                .map(|fix| {
+                    Message::new(
+                        OxcDiagnostic::warn("Unused directive"),
+                        fix.map_or(PossibleFixes::None, PossibleFixes::Single),
+                    )
+                })
+                .collect();
+            Fixer::new(source_text, fixes, Some(SourceType::default()))
+                .fix()
+                .fixed_code
+                .into_owned()
+        }
+
+        for prefix in ["eslint", "oxlint"] {
+            let cases = [
+                // Enable directives without a matching disable directive are removed.
+                (format!("a;\n/* {prefix}-enable */\nb;\n"), "a;\nb;\n".to_string()),
+                (format!("a;\n/* {prefix}-enable c, d */\nb;\n"), "a;\nb;\n".to_string()),
+                (format!("a; /* {prefix}-enable */ b;\n"), "a;   b;\n".to_string()),
+                // Only unused rules are removed from enable directives that close a disable directive.
+                (
+                    format!("/* {prefix}-disable c */\na;\n/* {prefix}-enable c, d */\n"),
+                    format!("/* {prefix}-disable c */\na;\n/* {prefix}-enable c */\n"),
+                ),
+                (
+                    format!("/* {prefix}-disable c */\na;\n/* {prefix}-enable d */\n"),
+                    format!("/* {prefix}-disable c */\na;\n"),
+                ),
+                // ESLint lets these enable directives (partially) close the active disable
+                // directive, so removing them would extend it.
+                (
+                    format!("/* {prefix}-disable */\na;\n/* {prefix}-enable c */\nb;\n"),
+                    format!("/* {prefix}-disable */\na;\n/* {prefix}-enable c */\nb;\n"),
+                ),
+                (
+                    format!("/* {prefix}-disable c */\na;\n/* {prefix}-enable */\nb;\n"),
+                    format!("/* {prefix}-disable c */\na;\n/* {prefix}-enable */\nb;\n"),
+                ),
+            ];
+            for (source_text, expected) in cases {
+                assert_eq!(fix_unused_enables(&source_text), expected, "{source_text}");
+            }
+        }
     }
 
     #[test]
